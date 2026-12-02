@@ -1,0 +1,91 @@
+name: Build CMD CLIENT POJAV 26.1 and 26.2
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mc: ["26.1", "26.2"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip project (newest zip wins)
+        shell: bash
+        run: |
+          BEST=""; BESTID=""
+          while IFS= read -r z; do
+            id=$(unzip -p "$z" 'cmd-client/lists/build_id.txt' 2>/dev/null | head -n1 | tr -d '\r' || true)
+            echo "zip: $z  build: ${id:-none}"
+            if [ -n "$id" ]; then
+              if [ -z "$BESTID" ] || [ "$(printf '%s\n%s\n' "$BESTID" "$id" | sort -V | tail -n1)" = "$id" ]; then BEST="$z"; BESTID="$id"; fi
+            fi
+          done < <(find . -iname '*.zip' -not -path './.git/*')
+          if [ -z "$BEST" ]; then BEST=$(find . -iname '*.zip' -not -path './.git/*' | head -n1); fi
+          if [ -z "$BEST" ]; then echo "NO ZIP FOUND in repo"; exit 1; fi
+          echo "USING: $BEST (build ${BESTID:-unknown})"
+          echo "### zip used: $BEST  |  build ${BESTID:-unknown}" >> "$GITHUB_STEP_SUMMARY"
+          unzip -q "$BEST"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.8.1"
+
+      - name: Generate core mod project
+        shell: bash
+        run: python3 cmd-client/scripts/prepare.py ${{ matrix.mc }}
+
+      - name: Compile core mod
+        id: compile
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! gradle -p cmd-client/work/${{ matrix.mc }} build --no-daemon 2>&1 | tee cmd-client/build.log; then
+            echo "=== compile failed, retrying WITHOUT the PvP package ===" | tee -a cmd-client/build.log
+            cp cmd-client/build.log cmd-client/build-pvp.log
+            python3 cmd-client/scripts/prepare.py ${{ matrix.mc }} nopvp
+            gradle -p cmd-client/work/${{ matrix.mc }} build --no-daemon 2>&1 | tee cmd-client/build.log
+          fi
+
+      - name: Build POJAV jar (small mod set only)
+        shell: bash
+        env:
+          LITE_ONLY: "1"
+        run: |
+          CORE=$(ls cmd-client/work/${{ matrix.mc }}/build/libs/*.jar 2>/dev/null | grep -v -- '-sources' | grep -v -- '-dev' | head -n1 || true)
+          if [ -z "$CORE" ]; then echo "core mod did not compile - no POJAV jar for ${{ matrix.mc }}"; exit 1; fi
+          python3 cmd-client/scripts/assemble.py ${{ matrix.mc }} "$CORE" "cmd-client/dist/unused-${{ matrix.mc }}.jar"
+          python3 cmd-client/scripts/make_lite.py "$CORE" "cmd-client/dist/CMD-CLIENT-POJAV-${{ matrix.mc }}.jar"
+
+      - name: Report in Summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### POJAV ${{ matrix.mc }}: core compile = ${{ steps.compile.outcome }}"
+            ls -la cmd-client/dist/CMD-CLIENT-POJAV-${{ matrix.mc }}.jar 2>/dev/null || true
+            if [ "${{ steps.compile.outcome }}" != "success" ]; then
+              echo '```'
+              grep -E -A2 "error:" cmd-client/build.log | head -40 || true
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CMD-CLIENT-POJAV-${{ matrix.mc }}
+          path: |
+            cmd-client/dist/CMD-CLIENT-POJAV-${{ matrix.mc }}.jar
+            cmd-client/dist/fabric-api-${{ matrix.mc }}.jar
+            cmd-client/dist/missing-${{ matrix.mc }}.txt
